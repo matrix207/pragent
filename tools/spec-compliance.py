@@ -83,13 +83,15 @@ FUNC_DEF_RE = re.compile(
 )
 
 # 延期标记 pattern(中英混合)
+# 注:中文项目常用全角标点(`:` U+FF1A、`,` U+FF0C、`。` U+3002),需一并匹配,
+# 否则 `/* TODO:...` 这类真 TODO 会漏检。
 DEFER_RE = re.compile(
     r"(T-\d+\s*(?:暂未|尚未|留待|未接入|TODO|FIXME)"
     r"|P\d+\s*范围"
     r"|留待后续"
     r"|暂未(?:接入|实现|启用)"
-    r"|TODO[:\s]"
-    r"|FIXME[:\s])",
+    r"|TODO[:\s\uFF1A]"   # ASCII 冒号 / 空白 / 全角冒号
+    r"|FIXME[:\s\uFF1A])",
 )
 
 # spec 中的 task ID 提取
@@ -210,11 +212,41 @@ def classify_caller(row: dict) -> str:
 
 
 SOURCE_EXT_RE = re.compile(r"\.(c|h|cpp|hpp|cc|cxx|py)$")
+# 行首是 `*` 或 `#`(允许前导空白)→ 视为注释延续/Python 注释
+COMMENT_LINE_PREFIX_RE = re.compile(r"^\s*[#*]")
+
+
+def _looks_like_comment(text: str, marker_start: int) -> bool:
+    """启发式:`text` 在 `marker_start` 之前是否构成注释上下文。
+
+    支持的注释形式:
+      - C/C++/Java/Go/Rust 行注释:`// ...` 出现在 marker 之前
+      - C 块注释开头同行:`/* ... ` 在 marker 之前(且没有更晚的 `*/`)
+      - C 块注释延续行:行以可选空白 + `*` 开头
+      - Python/shell:`#` 出现在 marker 之前
+
+    不能完美区分"`#`/`/`/`*` 出现在字符串字面量中"的情况,但已经能滤掉
+    绝大多数误报(像 prompt 模板里的描述文字、regex 字面量等)。
+    """
+    before = text[:marker_start]
+    if "//" in before:
+        return True
+    if "#" in before:
+        return True
+    block_open = before.rfind("/*")
+    block_close = before.rfind("*/")
+    if block_open > block_close:
+        return True
+    if COMMENT_LINE_PREFIX_RE.match(text):
+        return True
+    return False
 
 
 def find_defer_markers(diff: str) -> list[dict]:
     """从 diff 提取延期标记。仅扫描代码源文件,跳过 .md/.txt/.yml 等
-    (避免把文档/复盘里引用的代码片段当作真标记)。"""
+    (避免把文档/复盘里引用的代码片段当作真标记)。
+    并且仅当标记出现在**注释上下文**中才算数 —— 跳过字符串字面量/正则模式
+    本身的命中,避免 prompt 模板和 regex r-string 触发误报。"""
     results: list[dict] = []
     current_file = ""
     line_no = 0
@@ -245,15 +277,18 @@ def find_defer_markers(diff: str) -> list[dict]:
         else:
             continue
         m = DEFER_RE.search(text)
-        if m and line.startswith("+"):
-            task_id_m = re.search(r"T-\d+", text)
-            results.append({
-                "file": current_file,
-                "line": line_no,
-                "marker": m.group(0).strip(),
-                "task_id": task_id_m.group(0) if task_id_m else None,
-                "context": text.strip()[:200],
-            })
+        if not (m and line.startswith("+")):
+            continue
+        if not _looks_like_comment(text, m.start()):
+            continue  # 命中在字符串字面量/regex 模式里,不算真标记
+        task_id_m = re.search(r"T-\d+", text)
+        results.append({
+            "file": current_file,
+            "line": line_no,
+            "marker": m.group(0).strip(),
+            "task_id": task_id_m.group(0) if task_id_m else None,
+            "context": text.strip()[:200],
+        })
     return results
 
 
